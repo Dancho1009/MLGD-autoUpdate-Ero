@@ -1,0 +1,18 @@
+# Runtime and machine-local files
+config.json
+state.json
+update.log
+update.lock
+update_temp/
+
+# Archives and downloaded game files
+*.zip
+*.zip.part
+*.7z
+*.rar
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

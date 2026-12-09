@@ -1,0 +1,15 @@
+{
+  "gameExe": "muv_luv_girlsgardenx_cl.exe",
+  "gameId": 283,
+  "language": "cn",
+  "apiUrl": "https://www.ero-labs.com/api/getSingleHGame",
+  "keepConsoleOpen": false,
+  "downloadTimeoutMinutes": 60,
+  "protectedPaths": [
+    "autoUpdate",
+    "BepInEx",
+    "dotnet",
+    "doorstop_config.ini",
+    "winhttp.dll"
+  ]
+}

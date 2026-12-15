@@ -25,6 +25,13 @@ Assert-Equal (Test-SafeArchivePath -RelativePath 'C:\outside.dll') $false '绝�
 Assert-Equal (Test-ProtectedPath -RelativePath 'BepInEx\plugins\x.dll') $true 'BepInEx 应保护'
 Assert-Equal (Test-ProtectedPath -RelativePath 'GameAssembly.dll') $false '官方文件应允许覆盖'
 
+Assert-Equal (Format-Duration 45) '45 秒' '剩余时间秒级格式'
+Assert-Equal (Format-Duration 150) '2 分 30 秒' '剩余时间分钟格式'
+Assert-Equal (Format-Duration 3660) '1 小时 1 分' '剩余时间小时格式'
+Assert-Equal (Format-Duration -1) '' '未知剩余时间应为空'
+$progressEta = Get-DownloadProgress -DownloadedBytes 12345678 -TotalBytes 100000000 -SpeedBytesPerSecond 5242880 -EtaSeconds 16.5
+if (-not $progressEta.Status.Contains('剩余')) { throw '下载进度状态应包含剩余时间' }
+
 $same = [pscustomobject]@{ downloadUrl = 'u'; etag = 'e'; contentLength = 10; lastModified = 't' }
 $new = [pscustomobject]@{ downloadUrl = 'u2'; etag = 'e'; contentLength = 10; lastModified = 't' }
 Assert-Equal (Compare-RemoteState -Remote $same -Local $same) $false '相同状态不应更新'

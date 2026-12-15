@@ -31,6 +31,11 @@ function Initialize-Config {
         apiUrl = 'https://www.ero-labs.com/api/getSingleHGame'
         keepConsoleOpen = $false
         downloadTimeoutMinutes = 60
+        downloadRetryCount = 5
+        downloadRetryDelaySeconds = 5
+        downloadStallSeconds = 45
+        downloadMinSpeedKBps = 30
+        downloadStallRetryCount = 20
         protectedPaths = @('autoUpdate', 'BepInEx', 'dotnet', 'doorstop_config.ini', 'winhttp.dll')
     }
 
@@ -59,6 +64,36 @@ function Write-Log {
 function Normalize-RelativePath {
     param([Parameter(Mandatory = $true)][string]$RelativePath)
     return ($RelativePath -replace '/', '\').TrimStart('\')
+}
+
+function Get-ConfigValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        $Default
+    )
+    if ($null -eq $script:Config) { return $Default }
+    $property = $script:Config.PSObject.Properties[$Name]
+    if ($null -eq $property -or $null -eq $property.Value) { return $Default }
+    return $property.Value
+}
+
+function Get-PropertyValue {
+    param(
+        $InputObject,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    if ($null -eq $InputObject) { return $null }
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function ConvertTo-Int64Length {
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return [int64]0 }
+    $trimmed = $Text.Trim()
+    if ($trimmed -match '^\d+$') { return [int64]$trimmed }
+    return [int64]0
 }
 
 function Test-SafeArchivePath {
@@ -169,6 +204,28 @@ function Get-LocalState {
 }
 
 function Get-RemoteGameInfo {
+    $retryCount = [int](Get-ConfigValue -Name 'downloadRetryCount' -Default 5)
+    if ($retryCount -lt 0) { $retryCount = 0 }
+    $retryDelay = [int](Get-ConfigValue -Name 'downloadRetryDelaySeconds' -Default 5)
+    if ($retryDelay -lt 0) { $retryDelay = 0 }
+    $maxAttempts = $retryCount + 1
+    $lastError = $null
+
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            return Request-RemoteGameInfo
+        } catch {
+            $lastError = $_.Exception.Message
+            if ($attempt -ge $maxAttempts) { break }
+            Write-Log ('查询官网更新信息失败（第 {0}/{1} 次尝试）：{2}，{3} 秒后重试。' -f $attempt, $maxAttempts, $lastError, $retryDelay) 'WARN'
+            if ($retryDelay -gt 0) { Start-Sleep -Seconds $retryDelay }
+        }
+    }
+
+    throw ('查询官网更新信息失败，已尝试 {0} 次。最后一次错误：{1}' -f $maxAttempts, $lastError)
+}
+
+function Request-RemoteGameInfo {
     Write-Log '正在查询 EROLABS 官方 Windows 更新信息。'
     $body = @{ id = [int]$script:Config.gameId; lang = [string]$script:Config.language }
     $response = Invoke-RestMethod -Uri ([string]$script:Config.apiUrl) -Method Post -Body $body -TimeoutSec 30
@@ -204,47 +261,199 @@ function Get-RemoteGameInfo {
     }
 }
 
-function Ensure-TempDirectories {
-    if (Test-Path -LiteralPath $script:TempRoot) {
-        Remove-Item -LiteralPath $script:TempRoot -Recurse -Force
+function Clear-TempWorkingDirectories {
+    foreach ($name in @('extracted', 'backup')) {
+        $path = Join-Path $script:TempRoot $name
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }
+    foreach ($name in @('transaction.json', 'manifest.json')) {
+        $path = Join-Path $script:TempRoot $name
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    }
+}
+
+function Ensure-TempDirectories {
+    New-Item -ItemType Directory -Path $script:TempRoot -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $script:TempRoot 'download') -Force | Out-Null
+    Clear-TempWorkingDirectories
     New-Item -ItemType Directory -Path (Join-Path $script:TempRoot 'extracted') -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $script:TempRoot 'backup') -Force | Out-Null
 }
 
-function Download-GameArchive {
-    param([Parameter(Mandatory = $true)]$Remote)
-    $partPath = Join-Path $script:TempRoot 'download\game.zip.part'
-    $archivePath = Join-Path $script:TempRoot 'download\game.zip'
+function Get-DownloadPartPath {
+    return (Join-Path $script:TempRoot 'download\game.zip.part')
+}
+
+function Get-DownloadArchivePath {
+    return (Join-Path $script:TempRoot 'download\game.zip')
+}
+
+function Get-DownloadStatePath {
+    return (Join-Path $script:TempRoot 'download\download-state.json')
+}
+
+function Read-DownloadState {
+    $path = Get-DownloadStatePath
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        return Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+}
+
+function Save-DownloadState {
+    param(
+        [Parameter(Mandatory = $true)]$Remote,
+        [Parameter(Mandatory = $true)][int64]$DownloadedBytes
+    )
+    $state = [pscustomobject]@{
+        downloadUrl = [string](Get-PropertyValue -InputObject $Remote -Name 'downloadUrl')
+        etag = [string](Get-PropertyValue -InputObject $Remote -Name 'etag')
+        lastModified = [string](Get-PropertyValue -InputObject $Remote -Name 'lastModified')
+        contentLength = [string](Get-PropertyValue -InputObject $Remote -Name 'contentLength')
+        downloadedBytes = $DownloadedBytes
+    }
+    $state | ConvertTo-Json | Set-Content -LiteralPath (Get-DownloadStatePath) -Encoding UTF8
+}
+
+function Test-SameDownloadSource {
+    param(
+        [Parameter(Mandatory = $true)]$Remote,
+        $State
+    )
+    if ($null -eq $State) { return $false }
+    if ([string]$State.downloadUrl -ne [string](Get-PropertyValue -InputObject $Remote -Name 'downloadUrl')) { return $false }
+
+    $remoteETag = [string](Get-PropertyValue -InputObject $Remote -Name 'etag')
+    $remoteModified = [string](Get-PropertyValue -InputObject $Remote -Name 'lastModified')
+    if (-not [string]::IsNullOrWhiteSpace($remoteETag)) {
+        return ([string]$State.etag -eq $remoteETag)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($remoteModified)) {
+        return ([string]$State.lastModified -eq $remoteModified)
+    }
+    return $true
+}
+
+function New-DownloadRequest {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [int64]$ResumeFrom = 0
+    )
+    $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $Url)
+    if ($ResumeFrom -gt 0) {
+        $rangeHeader = New-Object System.Net.Http.Headers.RangeHeaderValue
+        $rangeItem = New-Object System.Net.Http.Headers.RangeItemHeaderValue([Nullable[int64]]$ResumeFrom, [Nullable[int64]]$null)
+        $rangeHeader.Ranges.Add($rangeItem)
+        $request.Headers.Range = $rangeHeader
+    }
+    return $request
+}
+
+function Invoke-DownloadAttempt {
+    param(
+        [Parameter(Mandatory = $true)]$Remote,
+        [Parameter(Mandatory = $true)][string]$PartPath
+    )
+    $url = [string](Get-PropertyValue -InputObject $Remote -Name 'downloadUrl')
+    $expectedTotal = ConvertTo-Int64Length ([string](Get-PropertyValue -InputObject $Remote -Name 'contentLength'))
+    $resumeFrom = [int64]0
+
+    if (Test-Path -LiteralPath $PartPath -PathType Leaf) {
+        $existingLength = [int64](Get-Item -LiteralPath $PartPath).Length
+        $state = Read-DownloadState
+        if (Test-SameDownloadSource -Remote $Remote -State $state) {
+            if ($expectedTotal -gt 0 -and $existingLength -gt $expectedTotal) {
+                Remove-Item -LiteralPath $PartPath -Force
+            } elseif ($expectedTotal -gt 0 -and $existingLength -eq $expectedTotal) {
+                return [pscustomobject]@{ Completed = $true; Stalled = $false; TotalBytes = $existingLength }
+            } else {
+                $resumeFrom = $existingLength
+            }
+        } else {
+            Write-Log '现有未完成更新包与官网信息不一致，将重新下载。' 'WARN'
+            Remove-Item -LiteralPath $PartPath -Force
+        }
+    }
+
     $client = New-DownloadHttpClient
-    $client.Timeout = [TimeSpan]::FromMinutes([double]$script:Config.downloadTimeoutMinutes)
+    $client.Timeout = [TimeSpan]::FromMinutes([double](Get-ConfigValue -Name 'downloadTimeoutMinutes' -Default 60))
+    $request = $null
     $response = $null
     $inputStream = $null
     $outputStream = $null
 
     try {
-        Write-Log '开始下载官方 ZIP。'
-        $response = $client.GetAsync([string]$Remote.downloadUrl, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
-        [void]$response.EnsureSuccessStatusCode()
-        $expectedLength = [int64]$response.Content.Headers.ContentLength
-        if ($expectedLength -le 0 -and [string]$Remote.contentLength -match '^\d+$') {
-            $expectedLength = [int64]$Remote.contentLength
+        if ($resumeFrom -gt 0) {
+            Write-Log ('检测到未完成下载，从 {0} 处继续。' -f (Format-Bytes $resumeFrom))
+        } else {
+            Write-Log '开始下载官方 ZIP。'
         }
 
+        $request = New-DownloadRequest -Url $url -ResumeFrom $resumeFrom
+        $response = $client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+        [void]$response.EnsureSuccessStatusCode()
+
+        $baseOffset = [int64]0
+        $totalBytes = $expectedTotal
+        if ($response.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent) {
+            $baseOffset = $resumeFrom
+            $rangeLength = [int64]0
+            if ($null -ne $response.Content.Headers.ContentRange -and $null -ne $response.Content.Headers.ContentRange.Length) {
+                $rangeLength = [int64]$response.Content.Headers.ContentRange.Length
+            }
+            if ($rangeLength -gt 0) { $totalBytes = $rangeLength }
+        } elseif ($resumeFrom -gt 0) {
+            Write-Log '下载服务器不支持断点续传，将重新下载整个文件。' 'WARN'
+        }
+
+        if ($totalBytes -le 0) {
+            $totalBytes = ConvertTo-Int64Length ([string]$response.Content.Headers.ContentLength)
+        }
+
+        $fileMode = [IO.FileMode]::Create
+        if ($baseOffset -gt 0) { $fileMode = [IO.FileMode]::Append }
+        $outputStream = New-Object IO.FileStream($PartPath, $fileMode, [IO.FileAccess]::Write, [IO.FileShare]::None)
         $inputStream = $response.Content.ReadAsStreamAsync().Result
-        $outputStream = New-Object IO.FileStream($partPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
         $buffer = New-Object byte[] (1024 * 1024)
-        $readTotal = [int64]0
+        $readTotal = $baseOffset
+        $attemptStart = [DateTime]::UtcNow
+        $stallSeconds = [int](Get-ConfigValue -Name 'downloadStallSeconds' -Default 45)
+        if ($stallSeconds -lt 0) { $stallSeconds = 0 }
+        $minSpeedBytes = [double](Get-ConfigValue -Name 'downloadMinSpeedKBps' -Default 30) * 1KB
+        if ($minSpeedBytes -lt 0) { $minSpeedBytes = 0 }
+        $windowStart = $attemptStart
+        $windowStartBytes = $baseOffset
         $lastReport = [DateTime]::UtcNow
-        $lastBytes = [int64]0
+        $lastBytes = $baseOffset
         while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
             $outputStream.Write($buffer, 0, $read)
             $readTotal += $read
             $now = [DateTime]::UtcNow
             if (($now - $lastReport).TotalMilliseconds -ge 500) {
+                if ($stallSeconds -gt 0 -and $minSpeedBytes -gt 0) {
+                    $windowSeconds = ($now - $windowStart).TotalSeconds
+                    if ($windowSeconds -ge $stallSeconds) {
+                        $windowSpeed = ($readTotal - $windowStartBytes) / $windowSeconds
+                        if ($windowSpeed -lt $minSpeedBytes) {
+                            Write-Log ('下载速度过低（{0:N1} KB/s，已持续 {1} 秒低于 {2:N0} KB/s）。' -f ($windowSpeed / 1KB), [int]$windowSeconds, ($minSpeedBytes / 1KB)) 'WARN'
+                            return [pscustomobject]@{ Completed = $false; Stalled = $true; TotalBytes = $readTotal }
+                        }
+                        $windowStart = $now
+                        $windowStartBytes = $readTotal
+                    }
+                }
                 $speed = ($readTotal - $lastBytes) / [Math]::Max(0.001, ($now - $lastReport).TotalSeconds)
-                $progress = Get-DownloadProgress -DownloadedBytes $readTotal -TotalBytes $expectedLength -SpeedBytesPerSecond $speed
+                $etaSeconds = -1.0
+                $elapsedTotal = ($now - $attemptStart).TotalSeconds
+                if ($elapsedTotal -gt 0) {
+                    $averageSpeed = ($readTotal - $baseOffset) / $elapsedTotal
+                    if ($totalBytes -gt 0 -and $averageSpeed -gt 0) {
+                        $etaSeconds = ($totalBytes - $readTotal) / $averageSpeed
+                    }
+                }
+                $progress = Get-DownloadProgress -DownloadedBytes $readTotal -TotalBytes $totalBytes -SpeedBytesPerSecond $speed -EtaSeconds $etaSeconds
                 Write-Progress -Activity '下载官方 ZIP' -Status $progress.Status -PercentComplete $progress.PercentComplete
                 $lastReport = $now
                 $lastBytes = $readTotal
@@ -254,25 +463,96 @@ function Download-GameArchive {
         $outputStream.Flush()
         $outputStream.Dispose()
         $outputStream = $null
-        if ($expectedLength -gt 0 -and $readTotal -ne $expectedLength) {
-            throw "下载大小不正确，期望 $expectedLength 字节，实际 $readTotal 字节。"
+
+        if ($totalBytes -gt 0 -and $readTotal -ne $totalBytes) {
+            return [pscustomobject]@{ Completed = $false; TotalBytes = $readTotal }
         }
-        Move-Item -LiteralPath $partPath -Destination $archivePath -Force
-        Write-Log ('下载完成，文件大小 {0}。' -f (Format-Bytes $readTotal))
-        return $archivePath
+        return [pscustomobject]@{ Completed = $true; TotalBytes = $readTotal }
     } finally {
         if ($null -ne $inputStream) { $inputStream.Dispose() }
         if ($null -ne $outputStream) { $outputStream.Dispose() }
         if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $request) { $request.Dispose() }
         $client.Dispose()
+        if (Test-Path -LiteralPath $PartPath -PathType Leaf) {
+            Save-DownloadState -Remote $Remote -DownloadedBytes ([int64](Get-Item -LiteralPath $PartPath).Length)
+        }
     }
+}
+
+function Download-GameArchive {
+    param([Parameter(Mandatory = $true)]$Remote)
+    $partPath = Get-DownloadPartPath
+    $archivePath = Get-DownloadArchivePath
+    $expectedTotal = ConvertTo-Int64Length ([string]$Remote.contentLength)
+    $retryCount = [int](Get-ConfigValue -Name 'downloadRetryCount' -Default 5)
+    if ($retryCount -lt 0) { $retryCount = 0 }
+    $retryDelay = [int](Get-ConfigValue -Name 'downloadRetryDelaySeconds' -Default 5)
+    if ($retryDelay -lt 0) { $retryDelay = 0 }
+    $maxAttempts = $retryCount + 1
+
+    if (Test-Path -LiteralPath $archivePath -PathType Leaf) {
+        $archiveLength = [int64](Get-Item -LiteralPath $archivePath).Length
+        if ($expectedTotal -le 0 -or $archiveLength -eq $expectedTotal) {
+            Write-Log ('发现已下载好的更新包，直接使用，大小 {0}。' -f (Format-Bytes $archiveLength))
+            return $archivePath
+        }
+        Remove-Item -LiteralPath $archivePath -Force
+    }
+
+    $lastError = $null
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            $result = Invoke-DownloadAttempt -Remote $Remote -PartPath $partPath
+            if ($result.Completed) {
+                Move-Item -LiteralPath $partPath -Destination $archivePath -Force
+                if (Test-Path -LiteralPath (Get-DownloadStatePath)) { Remove-Item -LiteralPath (Get-DownloadStatePath) -Force }
+                Write-Log ('下载完成，文件大小 {0}。' -f (Format-Bytes $result.TotalBytes))
+                return $archivePath
+            }
+            $lastError = '连接提前结束，文件不完整。'
+        } catch {
+            $lastError = $_.Exception.Message
+        }
+
+        if ($attempt -ge $maxAttempts) { break }
+
+        $resumeFrom = [int64]0
+        if (Test-Path -LiteralPath $partPath -PathType Leaf) { $resumeFrom = [int64](Get-Item -LiteralPath $partPath).Length }
+        $positionText = ''
+        if ($resumeFrom -gt 0) { $positionText = ('，已保留 {0} 供断点续传' -f (Format-Bytes $resumeFrom)) }
+        $delayText = ''
+        if ($retryDelay -gt 0) { $delayText = ('，{0} 秒后自动重试' -f $retryDelay) }
+        Write-Log ('下载中断（第 {0}/{1} 次尝试）：{2}{3}{4}。' -f $attempt, $maxAttempts, $lastError, $positionText, $delayText) 'WARN'
+        if ($retryDelay -gt 0) { Start-Sleep -Seconds $retryDelay }
+    }
+
+    throw ('下载更新包失败，已尝试 {0} 次。最后一次错误：{1}。未完成的下载已保留，下次运行会继续。' -f $maxAttempts, $lastError)
 }
 
 function Format-Bytes {
     param([int64]$Bytes)
     if ($Bytes -ge 1GB) { return ('{0:N2} GB' -f ($Bytes / 1GB)) }
     if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -lt 1KB) { return ('{0:N0} 字节' -f $Bytes) }
     return ('{0:N0} KB' -f ($Bytes / 1KB))
+}
+
+function Format-Duration {
+    param([double]$Seconds)
+    if (-not ($Seconds -ge 0) -or [double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds)) { return '' }
+    $total = [int][Math]::Ceiling($Seconds)
+    if ($total -lt 60) { return ('{0} 秒' -f $total) }
+    if ($total -lt 3600) {
+        $minutes = [int]($total / 60)
+        $seconds = $total % 60
+        if ($seconds -eq 0) { return ('{0} 分' -f $minutes) }
+        return ('{0} 分 {1} 秒' -f $minutes, $seconds)
+    }
+    $hours = [int]($total / 3600)
+    $minutes2 = [int](($total % 3600) / 60)
+    if ($minutes2 -eq 0) { return ('{0} 小时' -f $hours) }
+    return ('{0} 小时 {1} 分' -f $hours, $minutes2)
 }
 
 function New-DownloadHttpClient {
@@ -284,7 +564,8 @@ function Get-DownloadProgress {
     param(
         [int64]$DownloadedBytes,
         [int64]$TotalBytes,
-        [double]$SpeedBytesPerSecond
+        [double]$SpeedBytesPerSecond,
+        [double]$EtaSeconds = -1
     )
     $percent = 0.0
     if ($TotalBytes -gt 0) {
@@ -293,6 +574,8 @@ function Get-DownloadProgress {
     } else {
         $status = '{0}  {1:N1} MB/s' -f (Format-Bytes $DownloadedBytes), ($SpeedBytesPerSecond / 1MB)
     }
+    $etaText = Format-Duration $EtaSeconds
+    if (-not [string]::IsNullOrEmpty($etaText)) { $status = $status + '  剩余 ' + $etaText }
     return [pscustomobject]@{ PercentComplete = $percent; Status = $status }
 }
 
@@ -434,8 +717,12 @@ function Restore-Transaction {
 function Recover-InterruptedUpdate {
     if (-not (Test-Path -LiteralPath $script:TempRoot)) { return }
     $transactionPath = Join-Path $script:TempRoot 'transaction.json'
-    if (Test-Path -LiteralPath $transactionPath) { [void](Restore-Transaction) }
-    Remove-Item -LiteralPath $script:TempRoot -Recurse -Force
+    if (Test-Path -LiteralPath $transactionPath) {
+        [void](Restore-Transaction)
+        Remove-Item -LiteralPath $script:TempRoot -Recurse -Force
+        return
+    }
+    Clear-TempWorkingDirectories
 }
 
 function Save-RemoteState {
@@ -481,7 +768,9 @@ function Invoke-Update {
     } catch {
         $transactionPath = Join-Path $script:TempRoot 'transaction.json'
         if (Test-Path -LiteralPath $transactionPath) { [void](Restore-Transaction) }
-        if (Test-Path -LiteralPath $script:TempRoot) { Remove-Item -LiteralPath $script:TempRoot -Recurse -Force }
+        if (Test-Path -LiteralPath $script:TempRoot) {
+            try { Clear-TempWorkingDirectories } catch { Write-Log 'update_temp 暂时无法清理，下次启动时会继续清理。' 'WARN' }
+        }
         throw
     }
 }

@@ -6,18 +6,18 @@ Add-Type -AssemblyName System.Net.Http
 $root = Join-Path ([IO.Path]::GetTempPath()) ('GirlsGardenDownloadTest-' + [guid]::NewGuid().ToString('N'))
 $script:TempRoot = Join-Path $root 'update_temp'
 $script:LogPath = Join-Path $root 'update.log'
-$script:Config = [pscustomobject]@{ downloadTimeoutMinutes = 1 }
+$script:Config = [pscustomobject]@{ downloadTimeoutMinutes = 1; downloadRetryCount = 0; downloadRetryDelaySeconds = 0 }
 New-Item -ItemType Directory -Path (Join-Path $script:TempRoot 'download') -Force | Out-Null
 
 $payload = [Text.Encoding]::UTF8.GetBytes('test')
 $memory = New-Object IO.MemoryStream(,$payload)
-$content = [pscustomobject]@{ Headers = [pscustomobject]@{ ContentLength = [int64]$payload.Length }; TestStream = $memory }
+$content = [pscustomobject]@{ Headers = [pscustomobject]@{ ContentLength = [int64]$payload.Length; ContentRange = $null }; TestStream = $memory }
 $content | Add-Member -MemberType ScriptMethod -Name ReadAsStreamAsync -Value { [pscustomobject]@{ Result = $this.TestStream } } -Force
-$response = [pscustomobject]@{ Content = $content }
+$response = [pscustomobject]@{ Content = $content; StatusCode = [System.Net.HttpStatusCode]::OK }
 $response | Add-Member -MemberType ScriptMethod -Name EnsureSuccessStatusCode -Value { return $this } -Force
 $response | Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -Force
 $client = [pscustomobject]@{ Timeout = $null; RequestResult = [pscustomobject]@{ Result = $response } }
-$client | Add-Member -MemberType ScriptMethod -Name GetAsync -Value { param($url, $mode) return $this.RequestResult } -Force
+$client | Add-Member -MemberType ScriptMethod -Name SendAsync -Value { param($request, $mode) return $this.RequestResult } -Force
 $client | Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -Force
 
 function New-DownloadHttpClient { return $client }

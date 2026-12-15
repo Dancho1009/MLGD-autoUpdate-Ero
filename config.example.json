@@ -5,6 +5,8 @@
   "apiUrl": "https://www.ero-labs.com/api/getSingleHGame",
   "keepConsoleOpen": false,
   "downloadTimeoutMinutes": 60,
+  "downloadRetryCount": 5,
+  "downloadRetryDelaySeconds": 5,
   "protectedPaths": [
     "autoUpdate",
     "BepInEx",

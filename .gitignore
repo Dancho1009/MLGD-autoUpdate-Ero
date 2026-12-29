@@ -4,6 +4,9 @@ state.json
 update.log
 update.lock
 update_temp/
+Update-GirlsGardenX.ps1.previous
+.updater-*.tmp.ps1
+Update-GirlsGardenX.ps1.*.failed
 
 # Archives and downloaded game files
 *.zip

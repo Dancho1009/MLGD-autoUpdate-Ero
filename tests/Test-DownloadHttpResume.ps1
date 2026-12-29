@@ -76,7 +76,7 @@ public class GirlsGardenResumeServer : IDisposable {
                 byte[] headerBytes = Encoding.ASCII.GetBytes(header.ToString());
                 stream.Write(headerBytes, 0, headerBytes.Length);
 
-                bool dropMidBody = !partial && abortAfter > 0 && Volatile.Read(ref aborted) < 1;
+                bool dropMidBody = abortAfter > 0 && remaining > abortAfter;
                 long limit = dropMidBody ? abortAfter : remaining;
                 long sent = 0;
                 while (sent < limit) {
@@ -84,8 +84,8 @@ public class GirlsGardenResumeServer : IDisposable {
                     stream.Write(payload, (int)(start + sent), chunk);
                     sent += chunk;
                 }
-                if (dropMidBody) {
-                    Interlocked.Increment(ref aborted);
+                // Reset the first connection, then return short responses even on Range requests.
+                if (dropMidBody && Interlocked.Increment(ref aborted) == 1) {
                     client.Client.LingerState = new LingerOption(true, 0);
                     client.Client.Close();
                     return;
@@ -105,13 +105,13 @@ public class GirlsGardenResumeServer : IDisposable {
 $root = Join-Path ([IO.Path]::GetTempPath()) ('GirlsGardenHttpResume-' + [guid]::NewGuid().ToString('N'))
 $script:TempRoot = Join-Path $root 'update_temp'
 $script:LogPath = Join-Path $root 'update.log'
-$script:Config = [pscustomobject]@{ downloadTimeoutMinutes = 1; downloadRetryCount = 3; downloadRetryDelaySeconds = 0 }
+$script:Config = [pscustomobject]@{ downloadTimeoutMinutes = 1; downloadRetryCount = 5; downloadRetryDelaySeconds = 0 }
 New-Item -ItemType Directory -Path (Join-Path $script:TempRoot 'download') -Force | Out-Null
 
 $payload = New-Object byte[] 300000
 for ($index = 0; $index -lt $payload.Length; $index++) { $payload[$index] = [byte]($index % 251) }
 
-$server = New-Object GirlsGardenResumeServer -ArgumentList (@($payload), 100000)
+$server = New-Object GirlsGardenResumeServer -ArgumentList (@($payload), 32768)
 try {
     $remote = [pscustomobject]@{
         downloadUrl = ('http://127.0.0.1:' + $server.Port + '/test.zip')
@@ -126,8 +126,10 @@ try {
     for ($index = 0; $index -lt $payload.Length; $index++) {
         if ($actual[$index] -ne $payload[$index]) { throw ('content mismatch at offset ' + $index) }
     }
-    if ($server.Aborted -lt 1) { throw 'server never dropped the first response' }
-    if ($server.Requests -lt 2) { throw ('expected at least 2 requests, actual ' + $server.Requests) }
+    if ($server.Aborted -le 6) { throw 'test must exceed the consecutive failure limit with real progress' }
+    if ($server.Requests -ne ($server.Aborted + 1)) { throw 'unexpected request count' }
+    $resets = @(Select-String -LiteralPath $script:LogPath -Pattern '0/6')
+    if ($resets.Count -lt 7) { throw 'progress on repeated Range requests should reset the counter' }
 } finally {
     $server.Dispose()
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

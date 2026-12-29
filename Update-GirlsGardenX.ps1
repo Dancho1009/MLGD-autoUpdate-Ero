@@ -20,7 +20,8 @@ $script:LogPath = Join-Path $script:UpdateRoot 'update.log'
 $script:TempRoot = Join-Path $script:UpdateRoot 'update_temp'
 $script:LockPath = Join-Path $script:UpdateRoot 'update.lock'
 $script:GameExe = Join-Path $script:GameRoot 'muv_luv_girlsgardenx_cl.exe'
-$script:LockStream = $null
+# 发布正式版时与 GitHub Release 的 vX.Y.Z 标签保持一致。
+$script:UpdaterVersion = [version]'1.2.0'
 $script:Config = $null
 
 function Initialize-Config {
@@ -35,7 +36,6 @@ function Initialize-Config {
         downloadRetryDelaySeconds = 5
         downloadStallSeconds = 45
         downloadMinSpeedKBps = 30
-        downloadStallRetryCount = 20
         protectedPaths = @('autoUpdate', 'BepInEx', 'dotnet', 'doorstop_config.ini', 'winhttp.dll')
     }
 
@@ -175,7 +175,7 @@ namespace GirlsGardenConsole {
 
 function Acquire-UpdateLock {
     try {
-        $script:LockStream = New-Object IO.FileStream(
+        return New-Object IO.FileStream(
             $script:LockPath,
             [IO.FileMode]::OpenOrCreate,
             [IO.FileAccess]::ReadWrite,
@@ -186,11 +186,127 @@ function Acquire-UpdateLock {
     }
 }
 
-function Release-UpdateLock {
-    if ($null -ne $script:LockStream) {
-        $script:LockStream.Dispose()
-        $script:LockStream = $null
+function Request-UpdaterBytes {
+    param([string]$Uri, [int]$TimeoutSeconds, [int]$MaxBytes)
+    $client = New-DownloadHttpClient
+    try {
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+        $client.MaxResponseContentBufferSize = $MaxBytes
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd("MLGD-autoUpdate-Ero/$script:UpdaterVersion")
+        $reply = $client.GetAsync($Uri).GetAwaiter().GetResult()
+        try {
+            [void]$reply.EnsureSuccessStatusCode()
+            if ($reply.RequestMessage.RequestUri.Scheme -ne 'https') { throw 'GitHub 返回了非 HTTPS 地址。' }
+            return ,$reply.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        } finally { $reply.Dispose() }
+    } finally { $client.Dispose() }
+}
+
+function Get-UpdaterScriptBytes {
+    param([byte[]]$Package, [string]$Digest)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $actual = [BitConverter]::ToString($sha.ComputeHash($Package)).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ("sha256:$actual" -ne $Digest) { throw '更新器 ZIP 的 SHA-256 校验失败，已保留当前版本。' }
+
+    Add-Type -AssemblyName System.IO.Compression
+    $stream = [IO.MemoryStream]::new($Package, $false)
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
+        try {
+            # 只读取根目录的主脚本，包内的路径、配置和其他文件一律不落盘。
+            $scripts = @($zip.Entries | Where-Object { $_.FullName -eq 'Update-GirlsGardenX.ps1' })
+            if ($scripts.Count -ne 1 -or $scripts[0].Length -lt 1 -or $scripts[0].Length -gt 1MB) {
+                throw '更新包必须包含唯一且有效的 Update-GirlsGardenX.ps1。'
+            }
+            $reader = [IO.BinaryReader]::new($scripts[0].Open())
+            try { $bytes = $reader.ReadBytes([int]$scripts[0].Length + 1) }
+            finally { $reader.Dispose() }
+            if ($bytes.Length -ne $scripts[0].Length) { throw '更新器脚本大小不符。' }
+            return ,$bytes
+        } finally { $zip.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
+function Install-UpdaterScript {
+    param([byte[]]$Bytes, [version]$Version)
+    $target = Join-Path $script:UpdateRoot 'Update-GirlsGardenX.ps1'
+    $previous = "$target.previous"
+    $stage = Join-Path $script:UpdateRoot ('.updater-' + [guid]::NewGuid().ToString('N') + '.tmp.ps1')
+    try {
+        [IO.File]::WriteAllBytes($stage, $Bytes)
+        $tokens = $null
+        $errors = $null
+        $tree = [Management.Automation.Language.Parser]::ParseFile($stage, [ref]$tokens, [ref]$errors)
+        if ($errors.Count -gt 0 -or $null -eq $tree.ParamBlock) { throw '新版更新器未通过 PowerShell 语法检查。' }
+        $parameters = @($tree.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        $functions = @($tree.EndBlock.Statements | Where-Object {
+            $_ -is [Management.Automation.Language.FunctionDefinitionAst]
+        } | ForEach-Object { $_.Name })
+        foreach ($required in @('SkipMain', 'LaunchGame', 'WaitForGame', 'KeepConsole')) {
+            if ($parameters -notcontains $required) { throw "新版更新器缺少启动参数 -$required。" }
+        }
+        if ($functions -notcontains 'Invoke-GameWorkflow' -or $functions -notcontains 'Initialize-Config') {
+            throw '新版更新器缺少兼容的启动入口。'
+        }
+        # 只读语法树中的版本常量，确认标签匹配后才替换和载入脚本。
+        $declarations = @($tree.EndBlock.Statements | Where-Object {
+            $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $_.Left.Extent.Text -eq '$script:UpdaterVersion'
+        })
+        $literal = '\A\[version\]\s*[''"]' + [regex]::Escape($Version.ToString()) + '[''"]\z'
+        if ($declarations.Count -ne 1 -or $declarations[0].Right.Extent.Text -notmatch $literal) {
+            throw '更新包中的版本声明与 GitHub 标签不一致。'
+        }
+        [IO.File]::Replace($stage, $target, $previous)
+        return [pscustomobject]@{ Path = $target; Backup = $previous; Version = $Version }
+    } finally {
+        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
     }
+}
+
+function Invoke-UpdaterCheck {
+    param([switch]$CheckOnly)
+    $repo = 'Dancho1009/MLGD-autoUpdate-Ero'
+    Write-Log "检查 GitHub 更新器正式版，当前版本 v$script:UpdaterVersion。"
+    try {
+        $json = Request-UpdaterBytes -Uri "https://api.github.com/repos/$repo/releases/latest" -TimeoutSeconds 8 -MaxBytes 1MB
+        $release = [Text.Encoding]::UTF8.GetString($json) | ConvertFrom-Json
+        if ($release.draft -or $release.prerelease) { return }
+        $tag = [string]$release.tag_name
+        if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') { throw '无法识别正式版标签。' }
+        $latest = [version]$tag.Substring(1)
+    } catch {
+        Write-Log ('无法检查 GitHub 更新，继续使用本地更新器。{0}' -f $_.Exception.Message) 'WARN'
+        return
+    }
+    if ($latest -le $script:UpdaterVersion) {
+        Write-Log '更新器已是最新版本。'
+        return
+    }
+    Write-Log "发现更新器正式版 $tag。"
+    if ($CheckOnly) { return }
+
+    $name = "MLGD-autoUpdate-Ero-$tag.zip"
+    $uri = "https://github.com/$repo/releases/download/$tag/$name"
+    $assets = @(Get-PropertyValue $release 'assets' | Where-Object { (Get-PropertyValue $_ 'name') -ceq $name })
+    if ($assets.Count -ne 1 -or (Get-PropertyValue $assets[0] 'browser_download_url') -cne $uri) {
+        throw "GitHub 正式版 $tag 缺少唯一、来源正确的更新包 $name。"
+    }
+    $digest = [string](Get-PropertyValue $assets[0] 'digest')
+    $size = ConvertTo-Int64Length (Get-PropertyValue $assets[0] 'size')
+    if ($digest -notmatch '\Asha256:[a-f0-9]{64}\z' -or $size -le 0 -or $size -gt 4MB) {
+        throw "GitHub 正式版 $tag 的更新包大小或 SHA-256 摘要无效。"
+    }
+    Write-Log "正在下载并验证更新器 $tag。"
+    try {
+        $package = Request-UpdaterBytes -Uri $uri -TimeoutSeconds 30 -MaxBytes 4MB
+        if ($package.Length -ne $size) { throw 'ZIP 下载不完整。' }
+    } catch {
+        throw "更新器 $tag 下载失败，已保留当前版本。$($_.Exception.Message)"
+    }
+    $bytes = Get-UpdaterScriptBytes -Package $package -Digest $digest
+    return Install-UpdaterScript -Bytes $bytes -Version $latest
 }
 
 function Get-LocalState {
@@ -351,6 +467,19 @@ function New-DownloadRequest {
     return $request
 }
 
+function Get-DownloadResumeOffset {
+    param(
+        [Parameter(Mandatory = $true)]$Remote,
+        [Parameter(Mandatory = $true)][string]$PartPath
+    )
+    if (-not (Test-Path -LiteralPath $PartPath -PathType Leaf)) { return [int64]0 }
+    $length = [int64](Get-Item -LiteralPath $PartPath).Length
+    $expectedTotal = ConvertTo-Int64Length ([string](Get-PropertyValue -InputObject $Remote -Name 'contentLength'))
+    if ($expectedTotal -gt 0 -and $length -gt $expectedTotal) { return [int64]0 }
+    if (-not (Test-SameDownloadSource -Remote $Remote -State (Read-DownloadState))) { return [int64]0 }
+    return $length
+}
+
 function Invoke-DownloadAttempt {
     param(
         [Parameter(Mandatory = $true)]$Remote,
@@ -358,23 +487,13 @@ function Invoke-DownloadAttempt {
     )
     $url = [string](Get-PropertyValue -InputObject $Remote -Name 'downloadUrl')
     $expectedTotal = ConvertTo-Int64Length ([string](Get-PropertyValue -InputObject $Remote -Name 'contentLength'))
-    $resumeFrom = [int64]0
-
-    if (Test-Path -LiteralPath $PartPath -PathType Leaf) {
-        $existingLength = [int64](Get-Item -LiteralPath $PartPath).Length
-        $state = Read-DownloadState
-        if (Test-SameDownloadSource -Remote $Remote -State $state) {
-            if ($expectedTotal -gt 0 -and $existingLength -gt $expectedTotal) {
-                Remove-Item -LiteralPath $PartPath -Force
-            } elseif ($expectedTotal -gt 0 -and $existingLength -eq $expectedTotal) {
-                return [pscustomobject]@{ Completed = $true; Stalled = $false; TotalBytes = $existingLength }
-            } else {
-                $resumeFrom = $existingLength
-            }
-        } else {
-            Write-Log '现有未完成更新包与官网信息不一致，将重新下载。' 'WARN'
-            Remove-Item -LiteralPath $PartPath -Force
-        }
+    $resumeFrom = Get-DownloadResumeOffset -Remote $Remote -PartPath $PartPath
+    if ($expectedTotal -gt 0 -and $resumeFrom -eq $expectedTotal) {
+        return [pscustomobject]@{ Completed = $true; Stalled = $false; TotalBytes = $resumeFrom }
+    }
+    if ($resumeFrom -eq 0 -and (Test-Path -LiteralPath $PartPath -PathType Leaf)) {
+        Write-Log '现有未完成更新包为空或与官网信息不一致，将重新下载。' 'WARN'
+        Remove-Item -LiteralPath $PartPath -Force
     }
 
     $client = New-DownloadHttpClient
@@ -398,12 +517,18 @@ function Invoke-DownloadAttempt {
         $baseOffset = [int64]0
         $totalBytes = $expectedTotal
         if ($response.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent) {
-            $baseOffset = $resumeFrom
-            $rangeLength = [int64]0
-            if ($null -ne $response.Content.Headers.ContentRange -and $null -ne $response.Content.Headers.ContentRange.Length) {
-                $rangeLength = [int64]$response.Content.Headers.ContentRange.Length
+            # 在打开文件前校验分段，避免把重复内容或其他版本的数据追加到断点。
+            $range = $response.Content.Headers.ContentRange
+            if ($null -eq $range -or $null -eq $range.From -or $range.From -ne $resumeFrom) {
+                throw '服务器返回的续传位置与本地断点不一致'
             }
-            if ($rangeLength -gt 0) { $totalBytes = $rangeLength }
+            if ($null -ne $range.Length) {
+                if ($expectedTotal -gt 0 -and $range.Length -ne $expectedTotal) {
+                    throw '服务器返回的续传总大小与官网信息不一致'
+                }
+                $totalBytes = [int64]$range.Length
+            }
+            $baseOffset = $resumeFrom
         } elseif ($resumeFrom -gt 0) {
             Write-Log '下载服务器不支持断点续传，将重新下载整个文件。' 'WARN'
         }
@@ -437,7 +562,7 @@ function Invoke-DownloadAttempt {
                     if ($windowSeconds -ge $stallSeconds) {
                         $windowSpeed = ($readTotal - $windowStartBytes) / $windowSeconds
                         if ($windowSpeed -lt $minSpeedBytes) {
-                            Write-Log ('下载速度过低（{0:N1} KB/s，已持续 {1} 秒低于 {2:N0} KB/s）。' -f ($windowSpeed / 1KB), [int]$windowSeconds, ($minSpeedBytes / 1KB)) 'WARN'
+                            Write-Log ('下载速度过低（最近 {0} 秒平均 {1}，低于 {2}）。' -f [int]$windowSeconds, (Format-DownloadSpeed $windowSpeed), (Format-DownloadSpeed $minSpeedBytes)) 'WARN'
                             return [pscustomobject]@{ Completed = $false; Stalled = $true; TotalBytes = $readTotal }
                         }
                         $windowStart = $now
@@ -489,7 +614,7 @@ function Download-GameArchive {
     if ($retryCount -lt 0) { $retryCount = 0 }
     $retryDelay = [int](Get-ConfigValue -Name 'downloadRetryDelaySeconds' -Default 5)
     if ($retryDelay -lt 0) { $retryDelay = 0 }
-    $maxAttempts = $retryCount + 1
+    $failureLimit = $retryCount + 1
 
     if (Test-Path -LiteralPath $archivePath -PathType Leaf) {
         $archiveLength = [int64](Get-Item -LiteralPath $archivePath).Length
@@ -500,8 +625,10 @@ function Download-GameArchive {
         Remove-Item -LiteralPath $archivePath -Force
     }
 
-    $lastError = $null
-    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    # 以本轮最远有效断点为准。服务器忽略 Range 时，重复下载旧内容不能重置计数。
+    $furthestBytes = Get-DownloadResumeOffset -Remote $Remote -PartPath $partPath
+    $consecutiveFailures = 0
+    while ($true) {
         try {
             $result = Invoke-DownloadAttempt -Remote $Remote -PartPath $partPath
             if ($result.Completed) {
@@ -510,24 +637,37 @@ function Download-GameArchive {
                 Write-Log ('下载完成，文件大小 {0}。' -f (Format-Bytes $result.TotalBytes))
                 return $archivePath
             }
-            $lastError = '连接提前结束，文件不完整。'
+            if (Get-PropertyValue -InputObject $result -Name 'Stalled') {
+                $lastError = '下载速度持续过低'
+            } else {
+                $lastError = '连接提前结束，文件不完整'
+            }
         } catch {
             $lastError = $_.Exception.Message
         }
 
-        if ($attempt -ge $maxAttempts) { break }
+        if ($retryCount -eq 0) {
+            throw ('下载更新包失败，已禁用自动重试。最后一次错误：{0}。' -f $lastError)
+        }
 
-        $resumeFrom = [int64]0
-        if (Test-Path -LiteralPath $partPath -PathType Leaf) { $resumeFrom = [int64](Get-Item -LiteralPath $partPath).Length }
+        # Read 抛异常前也可能已经写入了新数据，等流关闭并保存断点后再判断。
+        $resumeFrom = Get-DownloadResumeOffset -Remote $Remote -PartPath $partPath
+        if ($resumeFrom -gt $furthestBytes) {
+            $furthestBytes = $resumeFrom
+            $consecutiveFailures = 0
+        } else {
+            $consecutiveFailures++
+        }
+        if ($consecutiveFailures -ge $failureLimit) {
+            throw ('下载更新包失败（连续无进展 {0}/{1}）。最后一次错误：{2}。未完成的下载已保留，下次运行会继续。' -f $consecutiveFailures, $failureLimit, $lastError)
+        }
         $positionText = ''
         if ($resumeFrom -gt 0) { $positionText = ('，已保留 {0} 供断点续传' -f (Format-Bytes $resumeFrom)) }
         $delayText = ''
         if ($retryDelay -gt 0) { $delayText = ('，{0} 秒后自动重试' -f $retryDelay) }
-        Write-Log ('下载中断（第 {0}/{1} 次尝试）：{2}{3}{4}。' -f $attempt, $maxAttempts, $lastError, $positionText, $delayText) 'WARN'
+        Write-Log ('下载中断（连续无进展 {0}/{1}）：{2}{3}{4}。' -f $consecutiveFailures, $failureLimit, $lastError, $positionText, $delayText) 'WARN'
         if ($retryDelay -gt 0) { Start-Sleep -Seconds $retryDelay }
     }
-
-    throw ('下载更新包失败，已尝试 {0} 次。最后一次错误：{1}。未完成的下载已保留，下次运行会继续。' -f $maxAttempts, $lastError)
 }
 
 function Format-Bytes {
@@ -560,6 +700,13 @@ function New-DownloadHttpClient {
     return New-Object System.Net.Http.HttpClient
 }
 
+function Format-DownloadSpeed {
+    param([double]$BytesPerSecond)
+    if ($BytesPerSecond -lt 1KB) { return ('{0:N0} B/s' -f $BytesPerSecond) }
+    if ($BytesPerSecond -lt 1MB) { return ('{0:N1} KB/s' -f ($BytesPerSecond / 1KB)) }
+    return ('{0:N1} MB/s' -f ($BytesPerSecond / 1MB))
+}
+
 function Get-DownloadProgress {
     param(
         [int64]$DownloadedBytes,
@@ -568,12 +715,12 @@ function Get-DownloadProgress {
         [double]$EtaSeconds = -1
     )
     $percent = 0.0
+    $status = Format-Bytes $DownloadedBytes
     if ($TotalBytes -gt 0) {
         $percent = [Math]::Min(100.0, [Math]::Max(0.0, $DownloadedBytes * 100.0 / $TotalBytes))
-        $status = '{0} / {1}  {2:N1} MB/s' -f (Format-Bytes $DownloadedBytes), (Format-Bytes $TotalBytes), ($SpeedBytesPerSecond / 1MB)
-    } else {
-        $status = '{0}  {1:N1} MB/s' -f (Format-Bytes $DownloadedBytes), ($SpeedBytesPerSecond / 1MB)
+        $status += ' / ' + (Format-Bytes $TotalBytes)
     }
+    $status += '  ' + (Format-DownloadSpeed $SpeedBytesPerSecond)
     $etaText = Format-Duration $EtaSeconds
     if (-not [string]::IsNullOrEmpty($etaText)) { $status = $status + '  剩余 ' + $etaText }
     return [pscustomobject]@{ PercentComplete = $percent; Status = $status }
@@ -775,10 +922,35 @@ function Invoke-Update {
     }
 }
 
+function Invoke-GameWorkflow {
+    Recover-InterruptedUpdate
+    if (-not (Test-Path -LiteralPath $script:GameExe -PathType Leaf)) { throw "找不到游戏主程序：$script:GameExe" }
+    if (Test-GameRunning) { throw '检测到游戏已经运行，请勿重复启动更新器。' }
+
+    $remote = Get-RemoteGameInfo
+    $local = Get-LocalState
+    $needsUpdate = Compare-RemoteState -Remote $remote -Local $local
+    Write-Log ('官网包：{0}，大小：{1}' -f $remote.fileName, $remote.contentLength)
+    if ($CheckOnly) {
+        if ($needsUpdate) { Write-Log '检查结果：需要更新。' } else { Write-Log '检查结果：当前已是最新版。' }
+        return
+    }
+    if ($needsUpdate) {
+        Invoke-Update $remote
+    } else {
+        Write-Log '当前已是官网最新版，无需更新。'
+    }
+    if ($LaunchGame) {
+        $hideConsole = Test-ShouldHideConsoleBeforeLaunch -LaunchGame:$LaunchGame -CheckOnly:$CheckOnly -CleanupOnly:$CleanupOnly -Rollback:$Rollback -KeepConsole:$KeepConsole
+        if ($hideConsole -and $needsUpdate) { Start-Sleep -Milliseconds 800 }
+        Start-Game -HideConsole:$hideConsole
+    }
+}
+
 function Invoke-Main {
     Initialize-Config
     New-Item -ItemType Directory -Path $script:UpdateRoot -Force | Out-Null
-    Acquire-UpdateLock
+    $startupLock = Acquire-UpdateLock
     try {
         if ($CleanupOnly) {
             if (Test-Path -LiteralPath $script:TempRoot) { Remove-Item -LiteralPath $script:TempRoot -Recurse -Force }
@@ -791,36 +963,28 @@ function Invoke-Main {
             return
         }
 
-        Recover-InterruptedUpdate
-        if (-not (Test-Path -LiteralPath $script:GameExe -PathType Leaf)) { throw "找不到游戏主程序：$script:GameExe" }
-        if (Test-GameRunning) { throw '检测到游戏已经运行，请勿重复启动更新器。' }
-
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         [Net.ServicePointManager]::Expect100Continue = $false
-        $remote = Get-RemoteGameInfo
-        $local = Get-LocalState
-        $needsUpdate = Compare-RemoteState -Remote $remote -Local $local
-        Write-Log ('官网包：{0}，大小：{1}' -f $remote.fileName, $remote.contentLength)
-        if ($CheckOnly) {
-            if ($needsUpdate) { Write-Log '检查结果：需要更新。' } else { Write-Log '检查结果：当前已是最新版。' }
-            return
-        }
-        $updated = $false
-        if ($needsUpdate) {
-            Invoke-Update $remote
-            $updated = $true
-        } else {
-            Write-Log '当前已是官网最新版，无需更新。'
-        }
-        if ($LaunchGame) {
-            $hideConsole = Test-ShouldHideConsoleBeforeLaunch -LaunchGame:$LaunchGame -CheckOnly:$CheckOnly -CleanupOnly:$CleanupOnly -Rollback:$Rollback -KeepConsole:$KeepConsole
-            if ($hideConsole -and $updated) {
-                Start-Sleep -Milliseconds 800
+        $installed = Invoke-UpdaterCheck -CheckOnly:$CheckOnly
+        if ($null -ne $installed) {
+            # 同一进程持锁载入新版，只调用一次游戏流程，保留 Steam 等待和窗口参数。
+            $options = @{ LaunchGame = $LaunchGame; WaitForGame = $WaitForGame; KeepConsole = $KeepConsole }
+            try {
+                . $installed.Path -SkipMain @options
+                if ($script:UpdaterVersion -ne $installed.Version) { throw '脚本版本与 GitHub 标签不一致。' }
+                Initialize-Config
+            } catch {
+                $reason = $_.Exception.Message
+                $rejected = $installed.Path + '.' + [guid]::NewGuid().ToString('N') + '.failed'
+                [IO.File]::Replace($installed.Backup, $installed.Path, $rejected)
+                [IO.File]::Delete($rejected)
+                throw "新版更新器初始化失败，已恢复原脚本。$reason"
             }
-            Start-Game -HideConsole:$hideConsole
+            Write-Log "更新器已更新至 v$script:UpdaterVersion，继续检查游戏。"
         }
+        Invoke-GameWorkflow
     } finally {
-        Release-UpdateLock
+        $startupLock.Dispose()
     }
 }
 

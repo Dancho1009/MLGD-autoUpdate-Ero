@@ -10,6 +10,11 @@ $httpClient.Dispose()
 $progress = Get-DownloadProgress -DownloadedBytes 12345678 -TotalBytes 100000000 -SpeedBytesPerSecond 5242880
 if ([math]::Abs([double]$progress.PercentComplete - 12.345678) -gt 0.01) { throw '下载进度百分比计算错误' }
 if (-not $progress.Status.Contains('11.8 MB')) { throw '下载进度状态文本错误' }
+if (-not $progress.Status.Contains('5.0 MB/s')) { throw '正常速度应以 MB/s 显示' }
+foreach ($total in @(0, 100000000)) {
+    $slow = Get-DownloadProgress -DownloadedBytes 12345678 -TotalBytes $total -SpeedBytesPerSecond (25KB)
+    if (-not $slow.Status.Contains('25.0 KB/s')) { throw '低速下载应显示 KB/s，避免被舍入为零' }
+}
 if (-not (Test-ShouldHideConsoleBeforeLaunch -LaunchGame)) { throw '启动游戏时应默认隐藏窗口' }
 if (Test-ShouldHideConsoleBeforeLaunch -LaunchGame -KeepConsole) { throw 'KeepConsole 应阻止隐藏窗口' }
 if (Test-ShouldHideConsoleBeforeLaunch -LaunchGame -CheckOnly) { throw 'CheckOnly 不应隐藏窗口' }
@@ -29,6 +34,8 @@ Assert-Equal (Format-Duration 45) '45 秒' '剩余时间秒级格式'
 Assert-Equal (Format-Duration 150) '2 分 30 秒' '剩余时间分钟格式'
 Assert-Equal (Format-Duration 3660) '1 小时 1 分' '剩余时间小时格式'
 Assert-Equal (Format-Duration -1) '' '未知剩余时间应为空'
+Assert-Equal (Format-DownloadSpeed 2) '2 B/s' '极低速下载应显示字节数'
+Assert-Equal (Format-DownloadSpeed 0) '0 B/s' '无流量时应显示零'
 $progressEta = Get-DownloadProgress -DownloadedBytes 12345678 -TotalBytes 100000000 -SpeedBytesPerSecond 5242880 -EtaSeconds 16.5
 if (-not $progressEta.Status.Contains('剩余')) { throw '下载进度状态应包含剩余时间' }
 
